@@ -1,46 +1,125 @@
 import mimetypes
 import asyncio
+import xml.etree.ElementTree as ET
 import httpx
 from typing import Optional
 from .types import InlineKeyboardMarkup
 
+class MaxAPIError(httpx.HTTPStatusError):
+    """MAX API failure, including HTTP 200 responses with success=false."""
+
+    def __init__(self, response, data):
+        self.code = data.get("code")
+        self.message = data.get("message")
+        self.data = data
+        super().__init__(
+            f"MAX API {response.status_code}: {self.code or 'unknown'}: {self.message or ''}",
+            request=response.request, response=response,
+        )
+
+
 class Bot:
-    BASE_URL = "https://botapi.max.ru"
+    BASE_URL = "https://platform-api2.max.ru"
 
-    def __init__(self, token: str):
+    def __init__(self, token: str, *, base_url=None, verify=True, transport=None):
         self.token = token
-        self.base_url = self.BASE_URL
-        self.client = httpx.AsyncClient()
+        self.base_url = (base_url or self.BASE_URL).rstrip("/")
+        self.client = httpx.AsyncClient(verify=verify, transport=transport)
 
-    async def _request(self, method: str, path: str, params=None, json=None, headers=None):
-        if params is None:
-            params = {}
+    async def close(self):
+        await self.client.aclose()
 
-        if headers is None:
-            headers = {}
+    async def __aenter__(self):
+        return self
 
-        headers.update({
-            "Content-Type": "application/json",
-            "Authorization": self.token  # ❗ теперь только тут
-        })
+    async def __aexit__(self, *args):
+        await self.close()
 
+    @staticmethod
+    def _recipient(chat_id, user_id):
+        if (chat_id is None) == (user_id is None):
+            raise ValueError("Передайте ровно один из chat_id или user_id")
+        return {"chat_id": chat_id} if chat_id is not None else {"user_id": user_id}
+
+    async def _request(self, method: str, path: str, params=None, json=None, headers=None, timeout=30.0):
+        if isinstance(json, dict) and isinstance(json.get("text"), str) and len(json["text"]) > 4000:
+            raise ValueError("Текст не должен превышать 4000 символов")
+        params = dict(params or {})
+        if "access_token" in params:
+            raise ValueError("Используйте Authorization вместо access_token в query")
+        params = {k: ",".join(map(str, v)) if isinstance(v, (list, tuple)) else v
+                  for k, v in params.items() if v is not None}
+        request_headers = dict(headers or {})
+        request_headers["Authorization"] = self.token
+        response = await self.client.request(
+            method, self.base_url + path, params=params, json=json,
+            headers=request_headers, timeout=timeout,
+        )
         try:
-            response = await self.client.request(
-                method=method,
-                url=self.base_url + path,
-                params=params,
-                json=json,
-                headers=headers,
-                timeout=httpx.Timeout(30.0)
-            )
+            data = response.json()
+        except ValueError:
             response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            print(f"[Bot] Ошибка запроса: {e}")
-            print(f"[Bot] Ответ сервера: {e.response.status_code} {e.response.text}")
             raise
-        except httpx.ReadTimeout:
-            return {}
+        if isinstance(data, dict) and (data.get("success") is False or response.is_error):
+            raise MaxAPIError(response, data)
+        response.raise_for_status()
+        return data
+
+    async def get_updates(self, marker=None, limit=100, timeout=30, types=None):
+        if not 1 <= limit <= 1000 or not 0 <= timeout <= 90:
+            raise ValueError("limit: 1..1000, timeout: 0..90")
+        return await self._request("GET", "/updates", params={
+            "marker": marker, "limit": limit, "timeout": timeout, "types": types,
+        }, timeout=timeout + 10)
+
+    async def set_commands(self, commands):
+        return await self._request("PATCH", "/me/commands", json={"commands": commands})
+
+    async def get_subscriptions(self):
+        return await self._request("GET", "/subscriptions")
+
+    async def subscribe(self, url, update_types=None, secret=None):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.port is not None:
+            raise ValueError("Webhook URL должен использовать HTTPS без указания порта")
+        body = {"url": url}
+        if update_types is not None:
+            body["update_types"] = update_types
+        if secret is not None:
+            body["secret"] = secret
+        return await self._request("POST", "/subscriptions", json=body)
+
+    async def unsubscribe(self, url):
+        return await self._request("DELETE", "/subscriptions", params={"url": url})
+
+    async def get_comments(self, message_id, *, after=None, before=None, count=None, comment_ids=None):
+        return await self._request("GET", f"/messages/{message_id}/comments",
+                                   params={"after": after, "before": before, "count": count, "comment_ids": comment_ids})
+
+    async def get_comment(self, message_id, comment_id):
+        return await self._request("GET", f"/messages/{message_id}/comments/{comment_id}")
+
+    async def send_comment(self, message_id, text, *, link=None, format=None):
+        body = {"text": text}
+        if link is not None:
+            body["link"] = link
+        if format is not None:
+            body["format"] = format
+        return await self._request("POST", f"/messages/{message_id}/comments", json=body)
+
+    async def update_comment(self, message_id, comment_id, text, *, link=None, format=None):
+        body = {"text": text}
+        if link is not None:
+            body["link"] = link
+        if format is not None:
+            body["format"] = format
+        return await self._request("PUT", f"/messages/{message_id}/comments",
+                                   params={"comment_id": comment_id}, json=body)
+
+    async def delete_comment(self, message_id, comment_id):
+        return await self._request("DELETE", f"/messages/{message_id}/comments",
+                                   params={"comment_id": comment_id})
 
     async def get_me(self):
         return await self._request("GET", "/me")
@@ -52,16 +131,12 @@ class Bot:
         text: str = "",
         reply_markup: Optional[InlineKeyboardMarkup] = None,
         notify: bool = True,
-        format: Optional[str] = None
+        format: Optional[str] = None,
+        attachments=None,
+        link=None,
+        disable_link_preview=None,
     ):
-        if not (chat_id or user_id):
-            raise ValueError("Нужно передать chat_id или user_id")
-
-        params = {}
-        if chat_id:
-            params["chat_id"] = chat_id
-        else:
-            params["user_id"] = user_id
+        params = self._recipient(chat_id, user_id)
 
         json_body = {
             "text": text,
@@ -71,8 +146,14 @@ class Bot:
         if format:
             json_body["format"] = format
 
-        if reply_markup:
-            json_body["attachments"] = [reply_markup.to_attachment()]
+        if attachments is not None:
+            json_body["attachments"] = list(attachments)
+        if reply_markup is not None:
+            json_body.setdefault("attachments", []).append(reply_markup.to_attachment())
+        if link is not None:
+            json_body["link"] = link
+        if disable_link_preview is not None:
+            params["disable_link_preview"] = disable_link_preview
 
         return await self._request(
             "POST",
@@ -82,10 +163,6 @@ class Bot:
         )
 
     async def answer_callback(self, callback_id: str, notification: str):
-        print("[Bot] ➤ Ответ на callback:", {
-            "callback_id": callback_id,
-            "notification": notification
-        })
         return await self._request(
             "POST",
             "/answers",
@@ -99,7 +176,8 @@ class Bot:
         text: str,
         reply_markup: Optional[InlineKeyboardMarkup] = None,
         notify: bool = True,
-        format: Optional[str] = None):
+        format: Optional[str] = None,
+        attachments=None):
 
         params = {
         "message_id": message_id,
@@ -113,12 +191,10 @@ class Bot:
         if format:
             json_body["format"] = format
 
-    # 👉 Если есть клавиатура — ставим её
-        if reply_markup:
-            json_body["attachments"] = [reply_markup.to_attachment()]
-        else:
-        # 👉 Если нет — явно очищаем
-            json_body["attachments"] = []
+        if attachments is not None:
+            json_body["attachments"] = list(attachments)
+        if reply_markup is not None:
+            json_body.setdefault("attachments", []).append(reply_markup.to_attachment())
 
         return await self._request( "PUT", "/messages", params=params, json=json_body)
 
@@ -126,45 +202,43 @@ class Bot:
         return await self._request("DELETE", "/messages", params={"message_id": message_id})
 
     async def upload_file(self, file_path: str, media_type: str) -> dict:
-    # 1. Запрашиваем upload URL и токен
-        resp = await self._request("POST", "/uploads", params={"type": media_type})
-        print(resp)
-        upload_url = resp["url"]
-        file_token = resp.get("token")
-
-        mime_type, _ = mimetypes.guess_type(file_path)
-
-    # 2. Загружаем файл
-        with open(file_path, "rb") as f:
-            files = {"data": (file_path, f, mime_type or "application/octet-stream")}
-
-            async with httpx.AsyncClient() as client:
-                upload_resp = await client.post(
-                    upload_url,
-                    files=files,
-                    headers={"Authorization": self.token},
-                )
-                upload_resp.raise_for_status()
-                print(upload_resp)
-            # Для image/file: получаем token из JSON ответа
-                if media_type == "file":
-                    try:
-                        upload_json = upload_resp.json()
-                        file_token = upload_json.get("token")
-                    except ValueError:
-                        raise ValueError("MAX API вернул некорректный JSON для image/file")
-                    
-                if media_type == "image":
-                    result = upload_resp.json()
-                    if "photos" in result and result["photos"]:
-                        first_size = next(iter(result["photos"].values()))
-                        token = first_size.get("token")
-                        if token:
-                            return {"token": token}
-                    raise ValueError("Не найден токен для изображения")
-            # Для audio/video: token уже есть в resp, JSON ждать не нужно
-        print(file_token)
-        return {"token": file_token}
+        from pathlib import Path
+        path = Path(file_path)
+        limits = {"image": 50 * 1024**2, "video": 250 * 1024**2,
+                  "audio": 256 * 1024**2, "file": 4 * 1024**3}
+        if media_type not in limits:
+            raise ValueError("media_type: image, video, audio или file")
+        if len(path.name) > 200:
+            raise ValueError("Название файла не должно превышать 200 символов")
+        if path.stat().st_size > limits[media_type]:
+            raise ValueError("Превышен максимальный размер файла для " + media_type)
+        upload = await self._request("POST", "/uploads", params={"type": media_type})
+        mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as file:
+            response = await self.client.post(
+                upload["url"], files={"data": (path.name, file, mime_type)}, timeout=120,
+                headers={"Authorization": self.token} if media_type == "image" else None,
+            )
+        response.raise_for_status()
+        # Audio/video upload returns XML retval, with the token from /uploads.
+        if media_type in ("audio", "video"):
+            try:
+                retval = ET.fromstring(response.text)
+            except ET.ParseError as exc:
+                raise ValueError("MAX вернул некорректное подтверждение загрузки") from exc
+            if retval.tag != "retval" or (retval.text or "").strip() != "1":
+                raise ValueError("MAX не подтвердил загрузку аудио/видео")
+            token = upload.get("token")
+        else:
+            result = response.json()
+            if media_type == "image":
+                token = next((photo.get("token") for photo in result.get("photos", {}).values()
+                              if photo.get("token")), None)
+            else:
+                token = result.get("token")
+        if not token:
+            raise ValueError("MAX не вернул токен загруженного файла")
+        return {"token": token}
 
     async def message_reply(
         self,
@@ -176,14 +250,7 @@ class Bot:
         notify: bool = True,
         format: Optional[str] = None
         ):
-        if not (chat_id or user_id):
-            raise ValueError("Нужно передать chat_id или user_id")
-
-        params = {}
-        if chat_id:
-            params["chat_id"] = chat_id
-        else:
-            params["user_id"] = user_id
+        params = self._recipient(chat_id, user_id)
 
         json_body = {
             "text": text,
@@ -202,85 +269,32 @@ class Bot:
 
         return await self._request("POST", "/messages", params=params, json=json_body)
 
+    async def reply(self, *args, **kwargs):
+        return await self.message_reply(*args, **kwargs)
+
     async def send_file(
-        self,
-        file_path: str,
-        media_type: str,
-        chat_id: Optional[int] = None,
-        user_id: Optional[int] = None,
-        text: str = "",
+        self, file_path: str, media_type: str, chat_id: Optional[int] = None,
+        user_id: Optional[int] = None, text: str = "",
         reply_markup: Optional[InlineKeyboardMarkup] = None,
-        notify: bool = True,
-        format: Optional[str] = None,
-        max_retries: int = 10
+        notify: bool = True, format: Optional[str] = None, max_retries: int = 10,
     ):
-    # 1. Получаем payload (а не token!)
+        params = self._recipient(chat_id, user_id)
+        if max_retries < 1:
+            raise ValueError("max_retries должен быть положительным")
         payload = await self.upload_file(file_path, media_type)
-        print(payload)
-    # 2. Формируем attachments
-        attachments = [
-            {
-                "type": media_type,
-                "payload": payload  # ❗ ключевое изменение
-            }
-            ]
-
-        #if reply_markup:
-            #attachments.append(reply_markup.to_attachment())
-
-        json_body = {
-            "text": text,
-            #"notify": str(notify).lower(),
-            "attachments": attachments
-            }
-
-        if format:
-            json_body["format"] = format
-
-        if not (chat_id or user_id):
-            raise ValueError("Нужно передать chat_id или user_id")
-
-        params = {}
-        if chat_id:
-            params["chat_id"] = chat_id
-        else:
-            params["user_id"] = user_id
-
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": self.token  # ❗ теперь тут
-            }
-
-    # 3. Ретраи с backoff (улучшил сразу)
-        delay = 2
-
-        for attempt in range(1, max_retries + 1):
-            resp = await self.client.post(
-                f"{self.base_url}/messages",
-                params=params,
-                json=json_body,
-                headers=headers,
-                timeout=60
-            )
-            print(json_body)
-            print(resp)
-            if resp.status_code < 400:
-                return resp
-
-
-            if (
-                "attachment.not.ready" in resp.text
-                or "not.processed" in resp.text
-                ):
-                print(f"Попытка {attempt}: файл обрабатывается, ждём {delay} сек...")
-                await asyncio.sleep(delay)
-                delay *= 2
-                continue
-
-            break
-
-        return resp
-
+        attachments = [{"type": media_type, "payload": payload}]
+        if reply_markup is not None:
+            attachments.append(reply_markup.to_attachment())
+        body = {"text": text, "notify": notify, "attachments": attachments}
+        if format is not None:
+            body["format"] = format
+        for attempt in range(max_retries):
+            try:
+                return await self._request("POST", "/messages", params=params, json=body, timeout=60)
+            except MaxAPIError as exc:
+                if exc.code != "attachment.not.ready" or attempt == max_retries - 1:
+                    raise
+                await asyncio.sleep(min(2 ** (attempt + 1), 60))
 
     async def download_media(self, url: str, dest_path: str = None):
         """
@@ -294,28 +308,14 @@ class Bot:
                 filename += ext
             dest_path = filename
 
-        async with httpx.AsyncClient() as client:
-            async with client.stream("GET", url, timeout=120) as response:
-                response.raise_for_status()
-                with open(dest_path, "wb") as f:
-                    async for chunk in response.aiter_bytes(1024 * 1024):
-                        f.write(chunk)
-        print(f"[Bot] Файл скачан: {dest_path}")
+        async with self.client.stream("GET", url, timeout=120) as response:
+            response.raise_for_status()
+            with open(dest_path, "wb") as f:
+                async for chunk in response.aiter_bytes(1024 * 1024):
+                    f.write(chunk)
         return dest_path
 
     async def _get_content_type(self, url):
-        async with httpx.AsyncClient() as client:
-            resp = await client.head(url)
-            return resp.headers.get("content-type")
-
-
-
-
-
-
-
-
-
-
-
-
+        resp = await self.client.head(url)
+        resp.raise_for_status()
+        return resp.headers.get("content-type")

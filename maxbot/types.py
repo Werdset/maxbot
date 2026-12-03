@@ -1,25 +1,25 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional, Literal
 
-from maxbot.fsm import State
+from maxbot.fsm import State, StorageKey
 
 
 class User(BaseModel):
     id: int = Field(alias="user_id")
-    first_name: str = ""
-    last_name: str = ""
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
     is_bot: Optional[bool] = None
-    name: str = ""
+    name: Optional[str] = None
+    username: Optional[str] = None
     last_activity_time: Optional[int] = 0
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class Recipient(BaseModel):
     chat_id: int
     chat_type: str
-    user_id: int
+    user_id: Optional[int] = None
 
 class Chat(BaseModel):
     id: int
@@ -31,6 +31,7 @@ class Attachment(BaseModel):
     url: Optional[str] = None
     token: Optional[str] = None
     id: Optional[str] = None
+    payload: dict = Field(default_factory=dict)
 
     async def download(self, bot, dest_path: Optional[str] = None):
         if not self.url:
@@ -41,34 +42,35 @@ class Message(BaseModel):
     id: str
     text: str
     chat: Chat
-    sender: User
+    sender: Optional[User] = None
     forward_from: Optional[User] = None
     forward_mid: Optional[str] = None
-    attachments: List[Attachment] = []
+    attachments: List[Attachment] = Field(default_factory=list)
 
     @classmethod
     def from_raw(cls, raw: dict):
-        link = raw.get("link", {})
+        link = raw.get("link") or {}
         forward_user = link.get("sender")
         forward_msg = link.get("message")
         body = raw.get("body", {})
 
         # Парсим вложения:
         attachments = []
-        for att in body.get("attachments", []):
-            payload = att.get("payload", {})
+        for att in body.get("attachments") or []:
+            payload = att.get("payload") or {}
             attachments.append(Attachment(
                 type=att.get("type"),
                 url=payload.get("url"),
                 token=payload.get("token"),
                 id=payload.get("id"),
+                payload=payload,
             ))
 
         return cls(
             id=body["mid"],
-            text=body.get("text", ""),
+            text=body.get("text") or "",
             chat=Chat(id=raw["recipient"]["chat_id"], type=raw["recipient"]["chat_type"]),
-            sender=User(user_id=raw["sender"]["user_id"], name=raw["sender"]["name"]),
+            sender=User(**raw["sender"]) if raw.get("sender") else None,
             forward_from=User(**forward_user) if forward_user else None,
             forward_mid=forward_msg["mid"] if forward_msg else None,
             attachments=attachments
@@ -80,23 +82,40 @@ class Message(BaseModel):
         from maxbot.dispatcher import get_current_dispatcher  # 👈 импорт внутри метода
         return get_current_dispatcher()
 
+    @property
+    def mid(self):
+        return self.id
+
+    @property
+    def chat_id(self):
+        return self.chat.id
+
+    async def reply(self, text="", **kwargs):
+        return await self.dispatcher.bot.message_reply(
+            message_id=self.id, chat_id=self.chat.id, text=text, **kwargs)
+
+    def storage_key(self):
+        return StorageKey(self.dispatcher.bot_id, self.chat.id, self.user_id())
+
     def user_id(self) -> int:
+        if self.sender is None:
+            raise ValueError("У сообщения нет отправителя-пользователя")
         return self.sender.id
 
     async def set_state(self, state: State):
-        self.dispatcher.storage.set_state(self.user_id(), state)
+        return await self.dispatcher.storage.set_state(self.storage_key(), state)
 
     async def get_state(self) -> Optional[str]:
-        return self.dispatcher.storage.get_state(self.user_id())
+        return await self.dispatcher.storage.get_state(self.storage_key())
 
     async def reset_state(self):
-        self.dispatcher.storage.reset_state(self.user_id())
+        return await self.dispatcher.storage.reset_state(self.storage_key())
 
     async def update_data(self, **kwargs):
-        self.dispatcher.storage.update_data(self.user_id(), **kwargs)
+        return await self.dispatcher.storage.update_data(self.storage_key(), **kwargs)
 
     async def get_data(self) -> dict:
-        return self.dispatcher.storage.get_data(self.user_id())
+        return await self.dispatcher.storage.get_data(self.storage_key())
 
     def get_attachment(self, type_: str) -> Optional[Attachment]:
         """
@@ -115,39 +134,48 @@ class Message(BaseModel):
 
 class Callback(BaseModel):
     callback_id: str
-    payload: str
+    payload: Optional[str] = None
     user: User
-    message: Message
+    message: Optional[Message] = None
 
     @property
     def dispatcher(self):
         from maxbot.dispatcher import get_current_dispatcher  # 👈 импорт внутри метода
         return get_current_dispatcher()
 
+    def storage_key(self):
+        chat_id = self.message.chat.id if self.message is not None else None
+        return StorageKey(self.dispatcher.bot_id, chat_id, self.user.id)
+
     def user_id(self) -> int:
         return self.user.id
 
     async def set_state(self, state: State):
-        self.dispatcher.storage.set_state(self.user_id(), state)
+        return await self.dispatcher.storage.set_state(self.storage_key(), state)
 
     async def get_state(self) -> Optional[str]:
-        return self.dispatcher.storage.get_state(self.user_id())
+        return await self.dispatcher.storage.get_state(self.storage_key())
 
     async def reset_state(self):
-        self.dispatcher.storage.reset_state(self.user_id())
+        return await self.dispatcher.storage.reset_state(self.storage_key())
 
     async def update_data(self, **kwargs):
-        self.dispatcher.storage.update_data(self.user_id(), **kwargs)
+        return await self.dispatcher.storage.update_data(self.storage_key(), **kwargs)
 
     async def get_data(self) -> dict:
-        return self.dispatcher.storage.get_data(self.user_id())
+        return await self.dispatcher.storage.get_data(self.storage_key())
 
 
 class InlineKeyboardButton(BaseModel):
     text: str
     callback_data: Optional[str] = None
     url: Optional[str] = None
-    type: Optional[Literal["callback", "link", "request_geo_location", "request_contact", "chat"]] = None
+    type: Optional[Literal["callback", "link", "request_geo_location", "request_contact", "chat", "open_app", "message", "clipboard"]] = None
+
+    payload: Optional[str] = None
+    quick: Optional[bool] = None
+    web_app: Optional[str] = None
+    contact_id: Optional[int] = None
 
     def to_dict(self):
         btn_type = self.type
@@ -166,8 +194,14 @@ class InlineKeyboardButton(BaseModel):
 
         if btn_type == "link" and self.url:
             data["url"] = self.url
-        elif self.callback_data:
-            data["payload"] = self.callback_data
+        elif btn_type in ("callback", "clipboard", "open_app"):
+            payload = self.payload if self.payload is not None else self.callback_data
+            if payload is not None:
+                data["payload"] = payload
+        for key in ("quick", "web_app", "contact_id"):
+            value = getattr(self, key)
+            if value is not None:
+                data[key] = value
 
         return data
 
